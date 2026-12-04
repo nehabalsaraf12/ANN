@@ -1,20 +1,26 @@
 """
 ANN Predictor - Flask app (single file, HTML included)
-Model: Keras Sequential  (10 inputs -> 8 -> 10 -> 1 sigmoid), pickled.
+Model: Keras Sequential (10 -> 8 -> 10 -> 1 sigmoid), stored in a pickle.
+
+NO TensorFlow needed: the weights are read straight out of the pickle (safely,
+without executing it) and the network runs in plain NumPy. This avoids version
+mismatch errors and out-of-memory crashes on Render.
 
 Run locally :  python app.py
-On Render   :  gunicorn app:app --workers 1 --threads 2 --timeout 180 --bind 0.0.0.0:$PORT
+On Render   :  gunicorn app:app --workers 1 --threads 2 --timeout 120 --bind 0.0.0.0:$PORT
 """
+import io
+import json
 import os
-
-os.environ.setdefault("KERAS_BACKEND", "tensorflow")
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-
 import pickle
+import pickletools
+import zipfile
+
+import h5py
 import numpy as np
 from flask import Flask, Response, jsonify, request
 
-BASE_DIR = os.path.dirname(os.path.abspath(ANN Pickle file.pkl))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # --------------------------------------------------------------------------
 # 1. CONFIG  ->  edit this section if your features differ
@@ -28,32 +34,102 @@ FEATURES = [
     "CreditScore", "Geography", "Gender", "Age", "Tenure",
     "Balance", "NumOfProducts", "HasCrCard", "IsActiveMember", "EstimatedSalary",
 ]
-# Label-encoding used during training (alphabetical, as LabelEncoder does)
-GEOGRAPHY_MAP = {"France": 0, "Germany": 1, "Spain": 2}
+GEOGRAPHY_MAP = {"France": 0, "Germany": 1, "Spain": 2}   # LabelEncoder (alphabetical)
 GENDER_MAP = {"Female": 0, "Male": 1}
 
+
 # --------------------------------------------------------------------------
-# 2. LOAD MODEL (once, at startup)
+# 2. LOAD MODEL (pure NumPy - no TensorFlow)
 # --------------------------------------------------------------------------
-def _load_pickle(name):
-    path = name if os.path.isabs(name) else os.path.join(BASE_DIR, name)
-    if not os.path.exists(path):
-        return None
-    with open(path, "rb") as f:
-        return pickle.load(f)
+def _find_file(name):
+    """Look for the file next to app.py, then in the working directory."""
+    for folder in (BASE_DIR, os.getcwd()):
+        path = name if os.path.isabs(name) else os.path.join(folder, name)
+        if os.path.exists(path):
+            return path
+    return None
 
 
-model = _load_pickle(MODEL_FILE)
-if model is None:
-    raise FileNotFoundError(f"Model file '{MODEL_FILE}' not found next to app.py")
+def _extract_keras_archive(pickle_path):
+    """Find the embedded .keras zip inside the pickle WITHOUT unpickling it."""
+    with open(pickle_path, "rb") as f:
+        data = f.read()
+    for opcode, arg, _ in pickletools.genops(data):
+        if isinstance(arg, (bytes, bytearray)) and bytes(arg[:4]) == b"PK\x03\x04":
+            return bytes(arg)
+    raise ValueError("No Keras model archive found inside the pickle file")
+
+
+def _dense_order(name):
+    # h5 group names: dense, dense_1, dense_2 ...  -> sort by creation order
+    tail = name.rsplit("_", 1)[-1]
+    return int(tail) if tail.isdigit() else 0
+
+
+def load_numpy_model(pickle_path):
+    archive = zipfile.ZipFile(io.BytesIO(_extract_keras_archive(pickle_path)))
+    config = json.loads(archive.read("config.json"))
+    activations = [
+        layer["config"].get("activation", "linear")
+        for layer in config["config"]["layers"]
+        if layer["class_name"] == "Dense"
+    ]
+    layers = []
+    with h5py.File(io.BytesIO(archive.read("model.weights.h5")), "r") as h5:
+        groups = sorted(h5["layers"].keys(), key=_dense_order)
+        groups = [g for g in groups if "vars" in h5["layers"][g] and len(h5["layers"][g]["vars"]) >= 2]
+        if len(groups) != len(activations):
+            raise ValueError(f"Layer mismatch: {len(groups)} weight groups vs {len(activations)} Dense layers")
+        for g, act in zip(groups, activations):
+            v = h5["layers"][g]["vars"]
+            layers.append((np.array(v["0"], dtype="float64"), np.array(v["1"], dtype="float64"), act))
+    return layers
+
+
+def _activate(z, name):
+    if name == "relu":
+        return np.maximum(z, 0.0)
+    if name == "sigmoid":
+        return 1.0 / (1.0 + np.exp(-np.clip(z, -500, 500)))
+    if name == "tanh":
+        return np.tanh(z)
+    if name == "softmax":
+        e = np.exp(z - z.max(axis=1, keepdims=True))
+        return e / e.sum(axis=1, keepdims=True)
+    return z  # linear
+
+
+def forward(layers, x):
+    for w, b, act in layers:
+        x = _activate(x @ w + b, act)
+    return x
+
+
+LOAD_ERROR = None
+layers = None
+scaler = None
 
 try:
-    scaler = _load_pickle(SCALER_FILE)
-except Exception as exc:  # e.g. scikit-learn not installed
-    print(f"[warn] could not load scaler: {exc}")
-    scaler = None
+    model_path = _find_file(MODEL_FILE)
+    if model_path is None:
+        raise FileNotFoundError(
+            f"'{MODEL_FILE}' not found. Put it in the same folder as app.py. "
+            f"Files here: {sorted(os.listdir(BASE_DIR))}"
+        )
+    layers = load_numpy_model(model_path)
+    print(f"[info] model loaded from {model_path}")
+except Exception as exc:
+    LOAD_ERROR = f"{type(exc).__name__}: {exc}"
+    print("[error] model load failed ->", LOAD_ERROR)
 
-print(f"[info] model loaded | scaler loaded: {scaler is not None}")
+try:
+    scaler_path = _find_file(SCALER_FILE)
+    if scaler_path:
+        with open(scaler_path, "rb") as f:
+            scaler = pickle.load(f)
+        print("[info] scaler loaded")
+except Exception as exc:  # e.g. scikit-learn missing
+    print(f"[warn] could not load scaler: {exc}")
 
 app = Flask(__name__)
 
@@ -68,11 +144,14 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", scaler_loaded=scaler is not None)
+    return jsonify(status="ok" if layers else "error", model_loaded=layers is not None,
+                   scaler_loaded=scaler is not None, error=LOAD_ERROR)
 
 
 @app.route("/predict", methods=["POST"])
 def predict():
+    if layers is None:
+        return jsonify(error=f"Model not loaded - {LOAD_ERROR}"), 500
     try:
         d = request.get_json(force=True)
         row = [
@@ -87,11 +166,11 @@ def predict():
             1.0 if d["IsActiveMember"] else 0.0,
             float(d["EstimatedSalary"]),
         ]
-        x = np.array([row], dtype="float32")
+        x = np.array([row], dtype="float64")
         if scaler is not None:
-            x = np.asarray(scaler.transform(x), dtype="float32")
+            x = np.asarray(scaler.transform(x), dtype="float64")
 
-        prob = float(model.predict(x, verbose=0)[0][0])
+        prob = float(forward(layers, x)[0][0])
         positive = prob >= THRESHOLD
         return jsonify(
             probability=round(prob, 4),
