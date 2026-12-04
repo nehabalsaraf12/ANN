@@ -1,0 +1,9 @@
+flask
+gunicorn
+numpy
+tensorflow-cpu
+keras==
+
+# Only needed if you also saved a fitted scaler (scaler.pkl) from scikit-learn.
+# Use the SAME version you trained with.
+# scikit-learn
