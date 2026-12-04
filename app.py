@@ -20,7 +20,7 @@ import h5py
 import numpy as np
 from flask import Flask, Response, jsonify, request
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.abspath(ANN.pkl))
 
 # --------------------------------------------------------------------------
 # 1. CONFIG  ->  edit this section if your features differ
