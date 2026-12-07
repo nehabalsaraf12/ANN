@@ -1,438 +1,578 @@
 """
-ANN Predictor - Flask app (single file, HTML included)
-Model: Keras Sequential (10 -> 8 -> 10 -> 1 sigmoid), stored in a pickle.
+Customer churn predictor - Flask app for the ANN model (ANN.pkl).
 
-NO TensorFlow needed: the weights are read straight out of the pickle (safely,
-without executing it) and the network runs in plain NumPy. This avoids version
-mismatch errors and out-of-memory crashes on Render.
+Model facts (read from the file):
+  * Keras 3.13.2 Sequential: 10 inputs -> Dense(8, relu) -> Dense(10, relu) -> Dense(1, sigmoid)
+  * Binary output: probability of class 1
 
-Run locally :  python app.py
-On Render   :  gunicorn app:app --workers 1 --threads 2 --timeout 120 --bind 0.0.0.0:$PORT
+Files expected next to this app.py:
+  * ANN.pkl      (required)  your trained model
+  * scaler.pkl   (optional)  the scaler / preprocessor you fitted during training.
+                             If you scaled your data before training (StandardScaler etc.),
+                             you MUST upload it too, otherwise predictions will be wrong.
+  * ann_weights.npz (optional) lightweight copy of the weights (see export_weights.py).
+                             If present, the app runs on NumPy only and never imports
+                             TensorFlow: ~100 MB of RAM instead of ~650 MB (fits Render free tier).
+
+IMPORTANT: the FEATURES list below must match, in the same ORDER, the columns the model
+was trained on. I assumed the common 10-column bank-churn layout. Edit names, labels,
+ranges and encodings to match your own dataset.
 """
-import io
-import json
+
 import os
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+
+import logging
 import pickle
-import pickletools
-import zipfile
+from pathlib import Path
 
-import h5py
 import numpy as np
-from flask import Flask, Response, jsonify, request
+from flask import Flask, jsonify, render_template_string, request
 
-BASE_DIR = os.path.dirname(os.path.abspath(ANN.pkl))
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("churn-app")
 
-# --------------------------------------------------------------------------
-# 1. CONFIG  ->  edit this section if your features differ
-# --------------------------------------------------------------------------
-MODEL_FILE = os.environ.get("MODEL_FILE", "ANN_Pickle_file")   # your pickle file name
-SCALER_FILE = os.environ.get("SCALER_FILE", "scaler.pkl")      # optional (StandardScaler etc.)
+BASE_DIR = Path(__file__).resolve().parent
+
+# --------------------------------------------------------------------------------------
+# 1. Page text and model settings  (edit freely)
+# --------------------------------------------------------------------------------------
+APP_TITLE = "Customer churn predictor"
+APP_SUBTITLE = "Enter a customer's details to estimate how likely they are to leave."
+POSITIVE_LABEL = "Likely to leave"      # model output >= threshold (class 1)
+NEGATIVE_LABEL = "Likely to stay"       # model output <  threshold (class 0)
 THRESHOLD = 0.5
 
-# The model expects 10 inputs, in THIS exact order (must match your training data).
+# --------------------------------------------------------------------------------------
+# 2. Input features - ORDER MUST MATCH TRAINING COLUMNS
+#    type "number": slider + number box   |   type "choice": pill buttons
+#    For "choice", `value` is the number that was fed to the model during training.
+# --------------------------------------------------------------------------------------
 FEATURES = [
-    "CreditScore", "Geography", "Gender", "Age", "Tenure",
-    "Balance", "NumOfProducts", "HasCrCard", "IsActiveMember", "EstimatedSalary",
+    # ---- Who they are
+    {"name": "Geography", "label": "Country", "type": "choice", "group": "Who they are",
+     "default": 0,
+     "options": [{"label": "France", "value": 0},
+                 {"label": "Germany", "value": 1},
+                 {"label": "Spain", "value": 2}]},
+    {"name": "Gender", "label": "Gender", "type": "choice", "group": "Who they are",
+     "default": 0,
+     "options": [{"label": "Female", "value": 0}, {"label": "Male", "value": 1}]},
+    {"name": "Age", "label": "Age", "type": "number", "group": "Who they are",
+     "min": 18, "max": 92, "step": 1, "default": 38, "suffix": "years"},
+
+    # ---- Their money
+    {"name": "CreditScore", "label": "Credit score", "type": "number", "group": "Their money",
+     "min": 300, "max": 850, "step": 1, "default": 650},
+    {"name": "Balance", "label": "Account balance", "type": "number", "group": "Their money",
+     "min": 0, "max": 250000, "step": 500, "default": 75000},
+    {"name": "EstimatedSalary", "label": "Estimated salary", "type": "number", "group": "Their money",
+     "min": 0, "max": 200000, "step": 500, "default": 100000},
+
+    # ---- Their relationship with the bank
+    {"name": "Tenure", "label": "Years as a customer", "type": "number",
+     "group": "Their relationship", "min": 0, "max": 10, "step": 1, "default": 5, "suffix": "years"},
+    {"name": "NumOfProducts", "label": "Products held", "type": "choice",
+     "group": "Their relationship", "default": 1,
+     "options": [{"label": "1", "value": 1}, {"label": "2", "value": 2},
+                 {"label": "3", "value": 3}, {"label": "4", "value": 4}]},
+    {"name": "HasCrCard", "label": "Has a credit card", "type": "choice",
+     "group": "Their relationship", "default": 1,
+     "options": [{"label": "Yes", "value": 1}, {"label": "No", "value": 0}]},
+    {"name": "IsActiveMember", "label": "Active member", "type": "choice",
+     "group": "Their relationship", "default": 1,
+     "options": [{"label": "Yes", "value": 1}, {"label": "No", "value": 0}]},
 ]
-GEOGRAPHY_MAP = {"France": 0, "Germany": 1, "Spain": 2}   # LabelEncoder (alphabetical)
-GENDER_MAP = {"Female": 0, "Male": 1}
+
+# --------------------------------------------------------------------------------------
+# 3. Load model (and optional scaler) once, when the server starts
+# --------------------------------------------------------------------------------------
+# File names - keep these files in the SAME folder as app.py
+MODEL_FILE = "ANN.pkl"             # your trained Keras model (required in full mode)
+SCALER_FILE = "scaler.pkl"         # optional: scaler fitted during training
+WEIGHTS_FILE = "ann_weights.npz"   # optional: lightweight weights (NumPy mode, no TensorFlow)
 
 
-# --------------------------------------------------------------------------
-# 2. LOAD MODEL (pure NumPy - no TensorFlow)
-# --------------------------------------------------------------------------
-def _find_file(name):
-    """Look for the file next to app.py, then in the working directory."""
-    for folder in (BASE_DIR, os.getcwd()):
-        path = name if os.path.isabs(name) else os.path.join(folder, name)
-        if os.path.exists(path):
-            return path
-    return None
+def _path(name):
+    p = BASE_DIR / name
+    return p if p.exists() else None
 
 
-def _extract_keras_archive(pickle_path):
-    """Find the embedded .keras zip inside the pickle WITHOUT unpickling it."""
-    with open(pickle_path, "rb") as f:
-        data = f.read()
-    for opcode, arg, _ in pickletools.genops(data):
-        if isinstance(arg, (bytes, bytearray)) and bytes(arg[:4]) == b"PK\x03\x04":
-            return bytes(arg)
-    raise ValueError("No Keras model archive found inside the pickle file")
+MODEL_PATH = _path(MODEL_FILE)
+SCALER_PATH = _path(SCALER_FILE)
+WEIGHTS_PATH = _path(WEIGHTS_FILE)
 
+if WEIGHTS_PATH is not None:
+    # ---- Lightweight mode: pure NumPy forward pass, no TensorFlow needed -------------
+    _w = np.load(WEIGHTS_PATH, allow_pickle=False)
+    _layers = []
+    for i, act in enumerate(_w["activations"].tolist()):
+        _layers.append((_w[f"W{i}"], _w[f"b{i}"], act))
+    _ACTS = {
+        "relu": lambda z: np.maximum(z, 0.0),
+        "sigmoid": lambda z: 1.0 / (1.0 + np.exp(-z)),
+        "tanh": np.tanh,
+        "linear": lambda z: z,
+    }
 
-def _dense_order(name):
-    # h5 group names: dense, dense_1, dense_2 ...  -> sort by creation order
-    tail = name.rsplit("_", 1)[-1]
-    return int(tail) if tail.isdigit() else 0
+    def score(x):
+        a = x.astype("float64")
+        for W, b, act in _layers:
+            a = _ACTS[act](a @ W + b)
+        return float(a[0][0])
 
+    log.info("Running in NumPy mode using %s", WEIGHTS_PATH.name)
+else:
+    # ---- Full mode: unpickle the Keras model from ANN.pkl ----------------------------
+    if MODEL_PATH is None:
+        raise FileNotFoundError(f"{MODEL_FILE} not found next to app.py (or add {WEIGHTS_FILE}).")
+    with open(MODEL_PATH, "rb") as fh:
+        model = pickle.load(fh)
+    model(np.zeros((1, len(FEATURES)), dtype="float32"), training=False)  # warm-up
 
-def load_numpy_model(pickle_path):
-    archive = zipfile.ZipFile(io.BytesIO(_extract_keras_archive(pickle_path)))
-    config = json.loads(archive.read("config.json"))
-    activations = [
-        layer["config"].get("activation", "linear")
-        for layer in config["config"]["layers"]
-        if layer["class_name"] == "Dense"
-    ]
-    layers = []
-    with h5py.File(io.BytesIO(archive.read("model.weights.h5")), "r") as h5:
-        groups = sorted(h5["layers"].keys(), key=_dense_order)
-        groups = [g for g in groups if "vars" in h5["layers"][g] and len(h5["layers"][g]["vars"]) >= 2]
-        if len(groups) != len(activations):
-            raise ValueError(f"Layer mismatch: {len(groups)} weight groups vs {len(activations)} Dense layers")
-        for g, act in zip(groups, activations):
-            v = h5["layers"][g]["vars"]
-            layers.append((np.array(v["0"], dtype="float64"), np.array(v["1"], dtype="float64"), act))
-    return layers
+    def score(x):
+        return float(np.asarray(model(x, training=False))[0][0])
 
+    log.info("Loaded Keras model from %s", MODEL_PATH.name)
 
-def _activate(z, name):
-    if name == "relu":
-        return np.maximum(z, 0.0)
-    if name == "sigmoid":
-        return 1.0 / (1.0 + np.exp(-np.clip(z, -500, 500)))
-    if name == "tanh":
-        return np.tanh(z)
-    if name == "softmax":
-        e = np.exp(z - z.max(axis=1, keepdims=True))
-        return e / e.sum(axis=1, keepdims=True)
-    return z  # linear
-
-
-def forward(layers, x):
-    for w, b, act in layers:
-        x = _activate(x @ w + b, act)
-    return x
-
-
-LOAD_ERROR = None
-layers = None
 scaler = None
+if SCALER_PATH is not None:
+    with open(SCALER_PATH, "rb") as fh:
+        scaler = pickle.load(fh)
+    log.info("Loaded scaler from %s", SCALER_PATH.name)
+else:
+    log.warning("No scaler.pkl found - inputs go to the model unscaled.")
 
-try:
-    model_path = _find_file(MODEL_FILE)
-    if model_path is None:
-        raise FileNotFoundError(
-            f"'{MODEL_FILE}' not found. Put it in the same folder as app.py. "
-            f"Files here: {sorted(os.listdir(BASE_DIR))}"
-        )
-    layers = load_numpy_model(model_path)
-    print(f"[info] model loaded from {model_path}")
-except Exception as exc:
-    LOAD_ERROR = f"{type(exc).__name__}: {exc}"
-    print("[error] model load failed ->", LOAD_ERROR)
-
-try:
-    scaler_path = _find_file(SCALER_FILE)
-    if scaler_path:
-        with open(scaler_path, "rb") as f:
-            scaler = pickle.load(f)
-        print("[info] scaler loaded")
-except Exception as exc:  # e.g. scikit-learn missing
-    print(f"[warn] could not load scaler: {exc}")
-
+# --------------------------------------------------------------------------------------
+# 4. Flask app
+# --------------------------------------------------------------------------------------
 app = Flask(__name__)
 
 
-# --------------------------------------------------------------------------
-# 3. ROUTES
-# --------------------------------------------------------------------------
-@app.route("/")
-def home():
-    return Response(HTML_PAGE, mimetype="text/html")
+def _group_features():
+    groups = {}
+    for f in FEATURES:
+        groups.setdefault(f["group"], []).append(f)
+    return list(groups.items())
 
 
-@app.route("/health")
-def health():
-    return jsonify(status="ok" if layers else "error", model_loaded=layers is not None,
-                   scaler_loaded=scaler is not None, error=LOAD_ERROR)
+def _parse(payload):
+    """Validate the JSON body and return a (1, n_features) float32 array."""
+    if not isinstance(payload, dict):
+        raise ValueError("Send the form values as a JSON object.")
+    row = []
+    for f in FEATURES:
+        raw = payload.get(f["name"])
+        if raw is None or raw == "":
+            raise ValueError(f"{f['label']} is required.")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{f['label']} must be a number.")
+        if not np.isfinite(val):
+            raise ValueError(f"{f['label']} must be a finite number.")
+        if f["type"] == "number" and not (f["min"] <= val <= f["max"]):
+            raise ValueError(f"{f['label']} must be between {f['min']} and {f['max']}.")
+        if f["type"] == "choice" and val not in [o["value"] for o in f["options"]]:
+            raise ValueError(f"Choose a valid option for {f['label']}.")
+        row.append(val)
+    return np.array([row], dtype="float32")
 
 
-@app.route("/predict", methods=["POST"])
+@app.get("/")
+def index():
+    return render_template_string(
+        PAGE,
+        title=APP_TITLE,
+        subtitle=APP_SUBTITLE,
+        groups=_group_features(),
+        n_features=len(FEATURES),
+        scaled=scaler is not None,
+        threshold=THRESHOLD,
+    )
+
+
+@app.post("/predict")
 def predict():
-    if layers is None:
-        return jsonify(error=f"Model not loaded - {LOAD_ERROR}"), 500
     try:
-        d = request.get_json(force=True)
-        row = [
-            float(d["CreditScore"]),
-            GEOGRAPHY_MAP[d["Geography"]],
-            GENDER_MAP[d["Gender"]],
-            float(d["Age"]),
-            float(d["Tenure"]),
-            float(d["Balance"]),
-            float(d["NumOfProducts"]),
-            1.0 if d["HasCrCard"] else 0.0,
-            1.0 if d["IsActiveMember"] else 0.0,
-            float(d["EstimatedSalary"]),
-        ]
-        x = np.array([row], dtype="float64")
+        x = _parse(request.get_json(silent=True))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+    try:
         if scaler is not None:
-            x = np.asarray(scaler.transform(x), dtype="float64")
+            x = np.asarray(scaler.transform(x), dtype="float32")
+        prob = score(x)
+    except Exception:  # pragma: no cover
+        log.exception("Prediction failed")
+        return jsonify(error="The model could not score this input. Check the server logs."), 500
 
-        prob = float(forward(layers, x)[0][0])
-        positive = prob >= THRESHOLD
-        return jsonify(
-            probability=round(prob, 4),
-            percent=round(prob * 100, 1),
-            positive=positive,
-            label="High risk of leaving" if positive else "Likely to stay",
-            scaled=scaler is not None,
-        )
-    except (KeyError, ValueError, TypeError) as exc:
-        return jsonify(error=f"Invalid input: {exc}"), 400
-    except Exception as exc:
-        return jsonify(error=f"Prediction failed: {exc}"), 500
+    is_positive = prob >= THRESHOLD
+    tier = "low" if prob < 0.35 else "medium" if prob < 0.65 else "high"
+    return jsonify(
+        probability=prob,
+        percent=round(prob * 100, 1),
+        label=POSITIVE_LABEL if is_positive else NEGATIVE_LABEL,
+        positive=is_positive,
+        tier=tier,
+        threshold=THRESHOLD,
+    )
 
 
-# --------------------------------------------------------------------------
-# 4. FRONT-END (plain string, so CSS/JS braces never clash with Jinja)
-# --------------------------------------------------------------------------
-HTML_PAGE = r"""<!DOCTYPE html>
+@app.get("/health")
+def health():
+    return jsonify(status="ok", scaler_loaded=scaler is not None)
+
+
+# --------------------------------------------------------------------------------------
+# 5. HTML / CSS / JS (kept inside app.py as requested)
+# --------------------------------------------------------------------------------------
+PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Neural Insight · ANN Predictor</title>
+<title>{{ title }}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 :root{
-  --bg:#070914; --card:rgba(255,255,255,.055); --stroke:rgba(255,255,255,.11);
-  --text:#eef0ff; --muted:#9aa0c3; --a:#7c5cff; --b:#22d3ee; --good:#34d399; --bad:#fb7185;
+  --ink:#0f1e2e;          /* deep navy */
+  --ink-2:#18304a;
+  --mist:#e9f0f0;         /* page background */
+  --card:#ffffff;
+  --line:#d5e0e0;
+  --text:#14212e;
+  --muted:#5b6b78;
+  --teal:#0f766e;
+  --teal-soft:#d7efec;
+  --amber:#f5b544;
+  --coral:#ef6a4c;
+  --mint:#34d3bd;
+  --on-ink:#eaf2f4;
+  --on-ink-muted:#9db2c2;
+  --display:"Bricolage Grotesque","Trebuchet MS",system-ui,sans-serif;
+  --body:"Instrument Sans",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
 }
-*{box-sizing:border-box;margin:0;padding:0}
-html{scroll-behavior:smooth}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
 body{
-  font-family:'Inter',system-ui,sans-serif;color:var(--text);background:var(--bg);
-  min-height:100vh;overflow-x:hidden;line-height:1.5;
+  margin:0;background:var(--mist);color:var(--text);
+  font:400 16px/1.55 var(--body);
+  padding:clamp(20px,4vw,48px) clamp(16px,4vw,40px) 40px;
 }
-/* animated background */
-.orb{position:fixed;border-radius:50%;filter:blur(90px);opacity:.5;z-index:0;animation:float 18s ease-in-out infinite}
-.o1{width:480px;height:480px;background:#5b3df5;top:-140px;left:-120px}
-.o2{width:420px;height:420px;background:#0891b2;bottom:-120px;right:-100px;animation-delay:-6s}
-.o3{width:300px;height:300px;background:#c026d3;top:45%;left:55%;opacity:.28;animation-delay:-11s}
-@keyframes float{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(40px,-50px) scale(1.12)}}
-body::after{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
-  background-image:radial-gradient(rgba(255,255,255,.07) 1px,transparent 1px);background-size:28px 28px;
-  mask-image:radial-gradient(ellipse at center,#000 30%,transparent 75%)}
+.wrap{max-width:1120px;margin:0 auto}
 
-.wrap{position:relative;z-index:1;max-width:1120px;margin:0 auto;padding:44px 22px 60px}
-header{text-align:center;margin-bottom:38px}
-.badge{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:99px;
-  background:var(--card);border:1px solid var(--stroke);font-size:.78rem;color:var(--muted);backdrop-filter:blur(10px)}
-.badge i{width:8px;height:8px;border-radius:50%;background:var(--good);box-shadow:0 0 10px var(--good);animation:pulse 2s infinite}
-@keyframes pulse{50%{opacity:.35}}
-h1{font-family:'Space Grotesk',sans-serif;font-size:clamp(2.2rem,5vw,3.6rem);font-weight:700;letter-spacing:-.03em;margin:18px 0 10px;line-height:1.08}
-h1 span{background:linear-gradient(100deg,var(--a),var(--b));-webkit-background-clip:text;background-clip:text;color:transparent}
-header p{color:var(--muted);max-width:560px;margin:0 auto}
+/* ---------- header ---------- */
+header{display:flex;gap:18px;align-items:flex-start;margin-bottom:32px}
+.mark{flex:none;width:52px;height:52px;border-radius:16px;background:var(--ink);display:grid;place-items:center}
+h1{
+  margin:0 0 6px;font:700 clamp(30px,4.6vw,46px)/1.05 var(--display);
+  letter-spacing:-.02em;color:var(--ink);
+}
+header p{margin:0;color:var(--muted);max-width:52ch}
 
-.grid{display:grid;grid-template-columns:1.35fr 1fr;gap:24px;align-items:start}
-@media(max-width:900px){.grid{grid-template-columns:1fr}}
-.card{background:var(--card);border:1px solid var(--stroke);border-radius:24px;padding:28px;
-  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:0 20px 60px rgba(0,0,0,.35)}
-.card h2{font-family:'Space Grotesk',sans-serif;font-size:1.15rem;margin-bottom:20px;display:flex;align-items:center;gap:10px}
-.card h2 .dot{width:30px;height:30px;border-radius:10px;display:grid;place-items:center;font-size:.95rem;
-  background:linear-gradient(135deg,var(--a),var(--b))}
+/* ---------- layout ---------- */
+main{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:28px;align-items:start}
 
-.fields{display:grid;grid-template-columns:1fr 1fr;gap:18px 20px}
-@media(max-width:560px){.fields{grid-template-columns:1fr}}
-.full{grid-column:1/-1}
-label{display:flex;justify-content:space-between;font-size:.8rem;font-weight:500;color:var(--muted);margin-bottom:8px;letter-spacing:.02em}
-label b{color:var(--text);font-family:'Space Grotesk',sans-serif;font-size:.95rem}
-input[type=number],select{
-  width:100%;padding:13px 15px;border-radius:14px;border:1px solid var(--stroke);background:rgba(255,255,255,.045);
-  color:var(--text);font:inherit;outline:none;transition:.2s;appearance:none;-webkit-appearance:none}
-select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%239aa0c3' stroke-width='2'%3E%3Cpath d='M1 1l5 5 5-5'/%3E%3C/svg%3E");
-  background-repeat:no-repeat;background-position:right 15px center;padding-right:38px}
-select option{background:#14172b;color:var(--text)}
-input:focus,select:focus{border-color:var(--a);box-shadow:0 0 0 4px rgba(124,92,255,.2);background:rgba(255,255,255,.07)}
-input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:9px;outline:none;
-  background:linear-gradient(90deg,var(--a) var(--p,50%),rgba(255,255,255,.12) var(--p,50%))}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;
-  border:4px solid var(--a);cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.4);transition:.15s}
-input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.18)}
-input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:4px solid var(--a);cursor:pointer}
+/* ---------- form ---------- */
+form{display:grid;gap:20px}
+.group{background:var(--card);border-radius:20px;padding:26px 28px 28px;border:1px solid var(--line)}
+.group h2{margin:0 0 20px;font:700 20px/1.2 var(--display);color:var(--ink);letter-spacing:-.01em}
+.fields{display:grid;gap:24px}
+.field{border:0;margin:0;padding:0;min-width:0}
+.field-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}
+label,legend{font-weight:600;font-size:15px;color:var(--text);padding:0}
+legend{margin-bottom:10px;float:left;width:100%}
+legend + *{clear:both}
 
-.switch{display:flex;align-items:center;justify-content:space-between;padding:13px 15px;border-radius:14px;
-  border:1px solid var(--stroke);background:rgba(255,255,255,.045);cursor:pointer;user-select:none;font-size:.9rem}
-.switch input{display:none}
-.track{width:44px;height:25px;border-radius:99px;background:rgba(255,255,255,.14);position:relative;transition:.25s;flex:none}
-.track::after{content:"";position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;background:#fff;transition:.25s}
-.switch input:checked + .track{background:linear-gradient(90deg,var(--a),var(--b))}
-.switch input:checked + .track::after{transform:translateX(19px)}
+/* number box */
+.num{display:inline-flex;align-items:center;gap:6px;background:var(--mist);border:1.5px solid transparent;border-radius:10px;padding:4px 10px}
+.num:focus-within{border-color:var(--teal);background:#fff}
+.num input{
+  width:7.5ch;border:0;background:transparent;font:600 15px var(--body);color:var(--ink);
+  text-align:right;outline:0;-moz-appearance:textfield;appearance:textfield;padding:2px 0;
+}
+.num input::-webkit-outer-spin-button,.num input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.num small{color:var(--muted);font-size:13px}
 
-button.go{
-  margin-top:26px;width:100%;padding:16px;border:0;border-radius:16px;cursor:pointer;color:#fff;
-  font:600 1rem 'Space Grotesk',sans-serif;letter-spacing:.02em;
-  background:linear-gradient(100deg,var(--a),#4f46e5 45%,var(--b));background-size:200% 100%;
-  box-shadow:0 12px 30px rgba(124,92,255,.4);transition:.3s}
-button.go:hover{background-position:100% 0;transform:translateY(-2px);box-shadow:0 16px 38px rgba(34,211,238,.35)}
-button.go:disabled{opacity:.6;cursor:wait;transform:none}
+/* slider */
+input[type=range]{
+  -webkit-appearance:none;appearance:none;width:100%;height:8px;border-radius:999px;margin:6px 0;
+  background:linear-gradient(to right,var(--teal) var(--pct,50%),var(--line) var(--pct,50%));
+  outline:0;cursor:pointer;
+}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;width:22px;height:22px;border-radius:50%;background:#fff;
+  border:5px solid var(--teal);box-shadow:0 1px 4px rgba(15,30,46,.3);
+}
+input[type=range]::-moz-range-thumb{
+  width:12px;height:12px;border-radius:50%;background:#fff;border:5px solid var(--teal);
+}
+input[type=range]:focus-visible::-webkit-slider-thumb{outline:3px solid var(--amber);outline-offset:2px}
+input[type=range]:focus-visible::-moz-range-thumb{outline:3px solid var(--amber);outline-offset:2px}
+.scale{display:flex;justify-content:space-between;color:var(--muted);font-size:12.5px;margin-top:2px}
 
-/* result */
-.result{position:sticky;top:20px;text-align:center}
-.gauge{position:relative;width:230px;height:230px;margin:6px auto 18px}
-.gauge svg{transform:rotate(-90deg);width:100%;height:100%}
-.gauge .bg{stroke:rgba(255,255,255,.09)}
-.gauge .fg{stroke:url(#g);stroke-linecap:round;transition:stroke-dashoffset 1.2s cubic-bezier(.2,.8,.2,1),stroke .4s}
-.gauge .num{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
-.num strong{font-family:'Space Grotesk',sans-serif;font-size:3rem;letter-spacing:-.03em;line-height:1}
-.num small{color:var(--muted);font-size:.78rem;margin-top:6px}
-.verdict{display:inline-block;padding:9px 20px;border-radius:99px;font-weight:600;font-size:.95rem;
-  background:rgba(255,255,255,.07);border:1px solid var(--stroke);transition:.4s}
-.verdict.good{background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.5);color:var(--good)}
-.verdict.bad{background:rgba(251,113,133,.14);border-color:rgba(251,113,133,.5);color:var(--bad)}
-.hint{color:var(--muted);font-size:.85rem;margin-top:16px;min-height:42px}
-.err{color:var(--bad)}
-.meta{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:22px}
-.meta div{background:rgba(255,255,255,.04);border:1px solid var(--stroke);border-radius:14px;padding:12px 6px}
-.meta b{display:block;font-family:'Space Grotesk',sans-serif;font-size:1.15rem}
-.meta span{font-size:.7rem;color:var(--muted)}
-footer{text-align:center;color:var(--muted);font-size:.78rem;margin-top:36px}
-.pop{animation:pop .6s cubic-bezier(.2,.9,.3,1.3)}
-@keyframes pop{0%{transform:scale(.9);opacity:.4}100%{transform:scale(1);opacity:1}}
+/* pills */
+.seg{display:flex;flex-wrap:wrap;gap:8px}
+.seg label{position:relative;cursor:pointer;font-weight:500}
+.seg input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer}
+.seg span{
+  display:inline-block;min-width:64px;text-align:center;padding:9px 18px;border-radius:999px;
+  border:1.5px solid var(--line);background:#fff;color:var(--text);font-size:15px;
+  transition:background .15s,border-color .15s,color .15s;
+}
+.seg label:hover span{border-color:var(--teal)}
+.seg input:checked + span{background:var(--teal);border-color:var(--teal);color:#fff;font-weight:600}
+.seg input:focus-visible + span{outline:3px solid var(--amber);outline-offset:2px}
+
+/* actions */
+.actions{display:flex;gap:12px;flex-wrap:wrap}
+button{font:600 16px var(--body);border-radius:14px;padding:15px 26px;cursor:pointer;border:0}
+button:focus-visible{outline:3px solid var(--amber);outline-offset:3px}
+.primary{background:var(--ink);color:#fff;flex:1 1 220px;transition:background .15s}
+.primary:hover{background:var(--ink-2)}
+.primary[disabled]{opacity:.7;cursor:progress}
+.ghost{background:transparent;color:var(--ink);border:1.5px solid var(--ink)}
+.ghost:hover{background:rgba(15,30,46,.06)}
+
+/* ---------- result panel ---------- */
+aside{
+  position:sticky;top:24px;background:var(--ink);color:var(--on-ink);
+  border-radius:28px;padding:30px 28px 28px;overflow:hidden;
+}
+aside h2{margin:0 0 4px;font:700 18px/1.2 var(--display);color:var(--on-ink-muted);letter-spacing:0}
+.gauge{display:block;width:100%;height:auto;margin:6px 0 0}
+.track{stroke:rgba(255,255,255,.12)}
+.arc{transition:stroke-dashoffset 1.1s cubic-bezier(.2,.8,.2,1)}
+.pct{font:700 36px var(--display);fill:#fff;letter-spacing:-.02em}
+.pct-sub{font:500 12.5px var(--body);fill:var(--on-ink-muted)}
+.verdict{margin:14px 0 6px;font:700 28px/1.1 var(--display);letter-spacing:-.015em;color:#fff}
+.note{margin:0 0 20px;color:var(--on-ink-muted);font-size:15px}
+.chip{
+  display:inline-block;padding:4px 12px;border-radius:999px;font-size:13px;font-weight:600;
+  margin-bottom:10px;background:rgba(255,255,255,.1);color:var(--on-ink);
+}
+.chip.low{background:rgba(52,211,189,.18);color:var(--mint)}
+.chip.medium{background:rgba(245,181,68,.18);color:var(--amber)}
+.chip.high{background:rgba(239,106,76,.2);color:#ff9d85}
+dl{margin:0;padding-top:16px;border-top:1px solid rgba(255,255,255,.12);display:grid;grid-template-columns:auto auto;gap:6px 12px;font-size:13.5px}
+dt{color:var(--on-ink-muted)}
+dd{margin:0;text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+.error{
+  margin:14px 0 0;padding:12px 14px;border-radius:12px;background:rgba(239,106,76,.16);color:#ffb7a6;font-size:14.5px
+}
+.warn{
+  margin:18px 0 0;padding:12px 14px;border-radius:12px;background:rgba(245,181,68,.12);color:#f3d28f;font-size:13.5px
+}
+[hidden]{display:none !important}
+
+/* ---------- responsive ---------- */
+@media (max-width:900px){
+  main{grid-template-columns:1fr}
+  aside{position:static}
+}
+@media (max-width:520px){
+  .group{padding:22px 18px}
+  header{flex-direction:column;gap:14px}
+  .actions button{flex:1 1 100%}
+}
+@media (prefers-reduced-motion:reduce){
+  .arc,.seg span,.primary{transition:none}
+}
 </style>
 </head>
 <body>
-<div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div>
-
 <div class="wrap">
+
   <header>
-    <span class="badge"><i></i> Neural network online · Keras Sequential</span>
-    <h1>Neural <span>Insight</span></h1>
-    <p>Enter the details below and our artificial neural network will estimate the probability instantly.</p>
+    <div class="mark" aria-hidden="true">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+        <path d="M4 20a10 10 0 0 1 20 0" stroke="#34d3bd" stroke-width="3" stroke-linecap="round"/>
+        <path d="M14 20l5-7" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="14" cy="20" r="2.4" fill="#fff"/>
+      </svg>
+    </div>
+    <div>
+      <h1>{{ title }}</h1>
+      <p>{{ subtitle }}</p>
+    </div>
   </header>
 
-  <div class="grid">
-    <!-- FORM -->
-    <form class="card" id="form" autocomplete="off">
-      <h2><span class="dot">✦</span> Input features</h2>
-      <div class="fields">
+  <main>
+    <form id="form" autocomplete="off" novalidate>
+      {% for gname, feats in groups %}
+      <section class="group">
+        <h2>{{ gname }}</h2>
+        <div class="fields">
+          {% for f in feats %}
+            {% if f.type == 'number' %}
+            <div class="field">
+              <div class="field-head">
+                <label for="n-{{ f.name }}">{{ f.label }}</label>
+                <span class="num">
+                  <input type="number" id="n-{{ f.name }}" name="{{ f.name }}" inputmode="decimal"
+                         min="{{ f.min }}" max="{{ f.max }}" step="{{ f.step }}" value="{{ f.default }}">
+                  {% if f.suffix %}<small>{{ f.suffix }}</small>{% endif %}
+                </span>
+              </div>
+              <input type="range" data-for="n-{{ f.name }}" aria-label="{{ f.label }} slider"
+                     min="{{ f.min }}" max="{{ f.max }}" step="{{ f.step }}" value="{{ f.default }}">
+              <div class="scale"><span>{{ '{:,}'.format(f.min) }}</span><span>{{ '{:,}'.format(f.max) }}</span></div>
+            </div>
+            {% else %}
+            <fieldset class="field">
+              <legend>{{ f.label }}</legend>
+              <div class="seg">
+                {% for o in f.options %}
+                <label>
+                  <input type="radio" name="{{ f.name }}" value="{{ o.value }}" {% if o.value == f.default %}checked{% endif %}>
+                  <span>{{ o.label }}</span>
+                </label>
+                {% endfor %}
+              </div>
+            </fieldset>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </section>
+      {% endfor %}
 
-        <div class="full">
-          <label for="CreditScore">Credit score <b id="v_CreditScore">650</b></label>
-          <input type="range" id="CreditScore" min="300" max="900" value="650">
-        </div>
-
-        <div>
-          <label for="Geography">Geography</label>
-          <select id="Geography"><option>France</option><option>Germany</option><option>Spain</option></select>
-        </div>
-        <div>
-          <label for="Gender">Gender</label>
-          <select id="Gender"><option>Female</option><option>Male</option></select>
-        </div>
-
-        <div class="full">
-          <label for="Age">Age <b id="v_Age">40</b></label>
-          <input type="range" id="Age" min="18" max="92" value="40">
-        </div>
-        <div>
-          <label for="Tenure">Tenure (years) <b id="v_Tenure">5</b></label>
-          <input type="range" id="Tenure" min="0" max="10" value="5">
-        </div>
-        <div>
-          <label for="NumOfProducts">Number of products <b id="v_NumOfProducts">1</b></label>
-          <input type="range" id="NumOfProducts" min="1" max="4" value="1">
-        </div>
-
-        <div>
-          <label for="Balance">Balance</label>
-          <input type="number" id="Balance" min="0" step="0.01" value="60000">
-        </div>
-        <div>
-          <label for="EstimatedSalary">Estimated salary</label>
-          <input type="number" id="EstimatedSalary" min="0" step="0.01" value="50000">
-        </div>
-
-        <label class="switch"><span>Has credit card</span>
-          <input type="checkbox" id="HasCrCard" checked><span class="track"></span></label>
-        <label class="switch"><span>Active member</span>
-          <input type="checkbox" id="IsActiveMember" checked><span class="track"></span></label>
+      <div class="actions">
+        <button type="submit" class="primary" id="go">Predict churn risk</button>
+        <button type="reset" class="ghost">Reset form</button>
       </div>
-      <button class="go" id="btn" type="submit">Run prediction →</button>
     </form>
 
-    <!-- RESULT -->
-    <aside class="card result">
-      <h2><span class="dot">◎</span> Prediction</h2>
-      <div class="gauge">
-        <svg viewBox="0 0 200 200">
-          <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs>
-          <circle class="bg" cx="100" cy="100" r="84" fill="none" stroke-width="14"/>
-          <circle class="fg" id="ring" cx="100" cy="100" r="84" fill="none" stroke-width="14"
-                  stroke-dasharray="527.8" stroke-dashoffset="527.8"/>
-        </svg>
-        <div class="num"><strong id="pct">--</strong><small>probability</small></div>
+    <aside aria-labelledby="res-h">
+      <h2 id="res-h">Churn risk</h2>
+
+      <svg class="gauge" viewBox="0 0 240 142" role="img" aria-label="Churn probability gauge">
+        <defs>
+          <linearGradient id="grad" gradientUnits="userSpaceOnUse" x1="20" y1="0" x2="220" y2="0">
+            <stop offset="0" stop-color="#34d3bd"/>
+            <stop offset=".55" stop-color="#f5b544"/>
+            <stop offset="1" stop-color="#ef6a4c"/>
+          </linearGradient>
+        </defs>
+        <path class="track" d="M20 120 A100 100 0 0 1 220 120" fill="none" stroke-width="18" stroke-linecap="round" pathLength="100"/>
+        <path id="arc" class="arc" d="M20 120 A100 100 0 0 1 220 120" fill="none" stroke="url(#grad)"
+              stroke-width="18" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100" style="opacity:0"/>
+        <text id="pct" class="pct" x="120" y="108" text-anchor="middle">--</text>
+        <text class="pct-sub" x="120" y="130" text-anchor="middle">chance of leaving</text>
+      </svg>
+
+      <div aria-live="polite">
+        <div id="empty">
+          <p class="verdict">No prediction yet</p>
+          <p class="note">Fill in the customer profile and choose Predict churn risk.</p>
+        </div>
+        <div id="out" hidden>
+          <span class="chip" id="chip"></span>
+          <p class="verdict" id="verdict"></p>
+          <p class="note" id="note"></p>
+          <dl>
+            <dt>Model output</dt><dd id="raw">-</dd>
+            <dt>Decision threshold</dt><dd>{{ '%.2f'|format(threshold) }}</dd>
+          </dl>
+        </div>
+        <p class="error" id="err" hidden role="alert"></p>
       </div>
-      <span class="verdict" id="verdict">Awaiting input</span>
-      <p class="hint" id="hint">Adjust the sliders and press <b>Run prediction</b>.</p>
-      <div class="meta">
-        <div><b>10</b><span>Inputs</span></div>
-        <div><b>2</b><span>Hidden layers</span></div>
-        <div><b>569</b><span>Parameters</span></div>
-      </div>
+
+      {% if not scaled %}
+      <p class="warn">No scaler.pkl found, so inputs go to the model as typed. If you scaled the data when training, upload that scaler next to app.py.</p>
+      {% endif %}
     </aside>
-  </div>
-  <footer>Built with Flask · TensorFlow / Keras · Deployed on Render</footer>
+  </main>
 </div>
 
 <script>
-const $ = id => document.getElementById(id);
-const CIRC = 527.8;
+(function () {
+  var form = document.getElementById('form');
+  var go = document.getElementById('go');
+  var arc = document.getElementById('arc');
+  var pctEl = document.getElementById('pct');
+  var out = document.getElementById('out');
+  var empty = document.getElementById('empty');
+  var err = document.getElementById('err');
 
-// live slider labels + filled track
-document.querySelectorAll('input[type=range]').forEach(r => {
-  const paint = () => {
-    $('v_' + r.id).textContent = r.value;
-    r.style.setProperty('--p', ((r.value - r.min) / (r.max - r.min) * 100) + '%');
-  };
-  r.addEventListener('input', paint); paint();
-});
-
-function countUp(el, to) {
-  const t0 = performance.now(), dur = 1100;
-  (function step(t) {
-    const k = Math.min((t - t0) / dur, 1), e = 1 - Math.pow(1 - k, 3);
-    el.textContent = (to * e).toFixed(1) + '%';
-    if (k < 1) requestAnimationFrame(step);
-  })(t0);
-}
-
-$('form').addEventListener('submit', async e => {
-  e.preventDefault();
-  const btn = $('btn'); btn.disabled = true; btn.textContent = 'Analysing…';
-  const body = {
-    CreditScore: $('CreditScore').value, Geography: $('Geography').value, Gender: $('Gender').value,
-    Age: $('Age').value, Tenure: $('Tenure').value, Balance: $('Balance').value || 0,
-    NumOfProducts: $('NumOfProducts').value, HasCrCard: $('HasCrCard').checked,
-    IsActiveMember: $('IsActiveMember').checked, EstimatedSalary: $('EstimatedSalary').value || 0
-  };
-  try {
-    const res = await fetch('/predict', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.error || 'Request failed');
-
-    $('ring').style.strokeDashoffset = CIRC * (1 - d.probability);
-    countUp($('pct'), d.percent);
-    const v = $('verdict');
-    v.textContent = d.label;
-    v.className = 'verdict pop ' + (d.positive ? 'bad' : 'good');
-    $('hint').className = 'hint';
-    $('hint').textContent = d.positive
-      ? 'The model sees a probability above 50%.'
-      : 'The model sees a probability below 50%.';
-    if (!d.scaled) $('hint').textContent += ' (No scaler loaded – inputs were sent unscaled.)';
-  } catch (err) {
-    $('hint').className = 'hint err';
-    $('hint').textContent = err.message;
-  } finally {
-    btn.disabled = false; btn.textContent = 'Run prediction →';
+  /* keep sliders and number boxes in sync */
+  function paint(r) {
+    var min = +r.min, max = +r.max;
+    r.style.setProperty('--pct', ((r.value - min) / (max - min) * 100) + '%');
   }
-});
+  document.querySelectorAll('input[type=range]').forEach(function (r) {
+    var box = document.getElementById(r.dataset.for);
+    paint(r);
+    r.addEventListener('input', function () { box.value = r.value; paint(r); });
+    box.addEventListener('input', function () {
+      if (box.value !== '') { r.value = box.value; paint(r); }
+    });
+    box.addEventListener('change', function () {
+      var v = parseFloat(box.value);
+      if (isNaN(v)) v = +r.value;
+      v = Math.min(+box.max, Math.max(+box.min, v));
+      box.value = v; r.value = v; paint(r);
+    });
+  });
+
+  form.addEventListener('reset', function () {
+    setTimeout(function () {
+      document.querySelectorAll('input[type=range]').forEach(function (r) {
+        var box = document.getElementById(r.dataset.for);
+        r.value = box.value; paint(r);
+      });
+      arc.style.strokeDashoffset = 100; arc.style.opacity = 0;
+      pctEl.textContent = '--';
+      out.hidden = true; empty.hidden = false; err.hidden = true;
+    }, 0);
+  });
+
+  function showError(msg) {
+    err.textContent = msg; err.hidden = false;
+  }
+
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    err.hidden = true;
+    var payload = {};
+    new FormData(form).forEach(function (v, k) { payload[k] = v; });
+
+    go.disabled = true; go.textContent = 'Predicting...';
+    fetch('/predict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+    .then(function (res) { return res.json().then(function (d) { return { ok: res.ok, d: d }; }); })
+    .then(function (r) {
+      if (!r.ok) { showError(r.d.error || 'Something went wrong.'); return; }
+      var d = r.d;
+      empty.hidden = true; out.hidden = false;
+      arc.style.opacity = 1;
+      arc.style.strokeDashoffset = 100 - Math.max(0, Math.min(100, d.percent));
+      pctEl.textContent = d.percent.toFixed(1) + '%';
+      document.getElementById('verdict').textContent = d.label;
+      document.getElementById('raw').textContent = d.probability.toFixed(4);
+      var chip = document.getElementById('chip');
+      chip.className = 'chip ' + d.tier;
+      chip.textContent = { low: 'Low risk', medium: 'Moderate risk', high: 'High risk' }[d.tier];
+      document.getElementById('note').textContent = {
+        low: 'This customer looks settled. No action needed right now.',
+        medium: 'Signals are mixed. This customer is worth keeping an eye on.',
+        high: 'This customer shows strong signs of leaving. Consider reaching out soon.'
+      }[d.tier];
+      if (window.matchMedia('(max-width:900px)').matches) {
+        document.getElementById('res-h').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    })
+    .catch(function () { showError('Could not reach the server. Check your connection and try again.'); })
+    .finally(function () { go.disabled = false; go.textContent = 'Predict churn risk'; });
+  });
+})();
 </script>
 </body>
 </html>
